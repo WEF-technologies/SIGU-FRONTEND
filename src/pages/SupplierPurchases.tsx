@@ -15,6 +15,7 @@ import { useConfirm } from "@/hooks/useConfirm";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import {
   isNotFoundError,
+  useSupplierPurchaseVehicles,
   useSupplierDetail,
   useSupplierPurchaseMutations,
   useSupplierPurchases,
@@ -99,6 +100,7 @@ export default function SupplierPurchases() {
   const [customFrom, setCustomFrom] = useState("");
   const [customTo, setCustomTo] = useState("");
   const [searchTerm, setSearchTerm] = useState("");
+  const [vehicleId, setVehicleId] = useState("");
   const [isFormOpen, setIsFormOpen] = useState(false);
   const [editingPurchase, setEditingPurchase] = useState<SupplierPurchase | null>(null);
 
@@ -110,12 +112,13 @@ export default function SupplierPurchases() {
   const isRangeInvalid = Boolean(dateFrom && dateTo && dateFrom > dateTo);
 
   const filters = useMemo<SupplierPurchaseFilters>(
-    () => ({ date_from: dateFrom, date_to: dateTo, search: debouncedSearch }),
-    [dateFrom, dateTo, debouncedSearch]
+    () => ({ date_from: dateFrom, date_to: dateTo, search: debouncedSearch, vehicle_id: vehicleId }),
+    [dateFrom, dateTo, debouncedSearch, vehicleId]
   );
 
   const supplierQuery = useSupplierDetail(supplierId);
   const purchasesQuery = useSupplierPurchases({ supplierId, filters, enabled: !isRangeInvalid });
+  const vehiclesQuery = useSupplierPurchaseVehicles();
   const { createPurchase, updatePurchase, deletePurchase } = useSupplierPurchaseMutations(supplierId);
 
   const supplier = supplierQuery.data;
@@ -126,7 +129,7 @@ export default function SupplierPurchases() {
   const isSupplierMissing = isNotFoundError(supplierQuery.error);
   const isHistoryUnavailable = Boolean(supplier) && isNotFoundError(purchasesQuery.error);
   const isSupplierInactive = isInactiveStatus(supplier?.status);
-  const hasFilters = period !== "all" || Boolean(searchTerm.trim());
+  const hasFilters = period !== "all" || Boolean(searchTerm.trim() || vehicleId);
   const isLoading = purchasesQuery.isLoading || supplierQuery.isLoading;
   // Un fallo al cargar no es lo mismo que "sin compras": una lista vacia por
   // error no puede mostrarse como historial vacio ni invitar a registrar.
@@ -203,6 +206,7 @@ export default function SupplierPurchases() {
     setCustomFrom("");
     setCustomTo("");
     setSearchTerm("");
+    setVehicleId("");
   };
 
   const columns = useMemo<Column<SupplierPurchase>[]>(
@@ -246,6 +250,13 @@ export default function SupplierPurchases() {
           <span className="whitespace-nowrap font-semibold tabular-nums text-primary-900">
             {formatAmount(purchase.amount)}
           </span>
+        ),
+      },
+      {
+        key: "vehicle_plate",
+        header: "Unidad",
+        render: (_, purchase) => (
+          <span className="whitespace-nowrap text-sm text-gray-700">{purchase.vehicle_plate || "Sin unidad"}</span>
         ),
       },
       {
@@ -321,7 +332,10 @@ export default function SupplierPurchases() {
             </p>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <Button asChild variant="outline" className="border-primary-200 text-primary hover:bg-primary-50">
+              <Link to="/proveedores/compras">Todas las compras</Link>
+            </Button>
             <Button
               variant="outline"
               size="icon"
@@ -425,6 +439,24 @@ export default function SupplierPurchases() {
                   value={searchTerm}
                   onChange={setSearchTerm}
                 />
+                <div>
+                  <Label htmlFor="purchase-vehicle-filter" className="sr-only">
+                    Filtrar por unidad
+                  </Label>
+                  <select
+                    id="purchase-vehicle-filter"
+                    value={vehicleId || "all"}
+                    onChange={(event) => setVehicleId(event.target.value === "all" ? "" : event.target.value)}
+                    className="h-10 w-full rounded-md border border-input bg-white px-3 text-base lg:w-56"
+                  >
+                    <option value="all">Todas las unidades</option>
+                    {vehiclesQuery.data?.map((vehicle) => (
+                      <option key={vehicle.id} value={vehicle.id}>
+                        {vehicle.plate_number} — {vehicle.brand} {vehicle.model}
+                      </option>
+                    ))}
+                  </select>
+                </div>
                 {hasFilters ? (
                   <Button variant="ghost" size="sm" onClick={clearFilters} className="shrink-0 text-gray-600">
                     Limpiar
@@ -493,7 +525,14 @@ export default function SupplierPurchases() {
       )}
 
       <FormModal isOpen={isFormOpen} onClose={closeForm} title={editingPurchase ? "Editar compra" : "Registrar compra"}>
-        <SupplierPurchaseForm editingPurchase={editingPurchase} onSubmit={handleSubmit} onCancel={closeForm} />
+        <SupplierPurchaseForm
+          editingPurchase={editingPurchase}
+          vehicles={vehiclesQuery.data ?? []}
+          isLoadingVehicles={vehiclesQuery.isLoading}
+          vehiclesError={Boolean(vehiclesQuery.error)}
+          onSubmit={handleSubmit}
+          onCancel={closeForm}
+        />
       </FormModal>
     </div>
   );

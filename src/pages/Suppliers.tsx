@@ -304,7 +304,13 @@ export default function Suppliers() {
           <h1 className="text-3xl font-bold text-primary-900">Proveedores</h1>
           <p className="text-sm text-secondary-dark">{countLabel}</p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button asChild variant="outline" className="border-primary-200 text-primary hover:bg-primary-50">
+            <Link to="/proveedores/compras">
+              <Receipt className="h-4 w-4" />
+              Todas las compras
+            </Link>
+          </Button>
           <Button
             variant="outline"
             size="icon"

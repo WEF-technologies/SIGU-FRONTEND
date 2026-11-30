@@ -3,12 +3,16 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import { VehiclePicker } from "@/components/shared/VehiclePicker";
 import { toDateOnlyLocalValue } from "@/lib/dates";
 import { formatAmount, parseAmountInput, toAmountInputValue } from "@/lib/money";
-import { SUPPLIER_PURCHASE_LIMITS, SupplierPurchase, SupplierPurchasePayload } from "@/types";
+import { SUPPLIER_PURCHASE_LIMITS, SupplierPurchase, SupplierPurchasePayload, Vehicle } from "@/types";
 
 interface SupplierPurchaseFormProps {
   editingPurchase?: SupplierPurchase | null;
+  vehicles: Vehicle[];
+  isLoadingVehicles?: boolean;
+  vehiclesError?: boolean;
   onSubmit: (payload: SupplierPurchasePayload) => Promise<boolean>;
   onCancel: () => void;
 }
@@ -18,6 +22,7 @@ interface PurchaseFormState {
   description: string;
   amount: string;
   invoice_number: string;
+  vehicle_id: string;
 }
 
 type PurchaseFormErrors = Partial<Record<keyof PurchaseFormState, string>>;
@@ -29,6 +34,7 @@ const createEmptyState = (): PurchaseFormState => ({
   description: "",
   amount: "",
   invoice_number: "",
+  vehicle_id: "",
 });
 
 const toFormState = (purchase: SupplierPurchase): PurchaseFormState => ({
@@ -36,6 +42,7 @@ const toFormState = (purchase: SupplierPurchase): PurchaseFormState => ({
   description: purchase.description,
   amount: toAmountInputValue(purchase.amount),
   invoice_number: purchase.invoice_number ?? "",
+  vehicle_id: purchase.vehicle_id ?? "",
 });
 
 /**
@@ -68,7 +75,14 @@ const validate = (state: PurchaseFormState) => {
   return { errors, amount };
 };
 
-export function SupplierPurchaseForm({ editingPurchase, onSubmit, onCancel }: SupplierPurchaseFormProps) {
+export function SupplierPurchaseForm({
+  editingPurchase,
+  vehicles,
+  isLoadingVehicles = false,
+  vehiclesError = false,
+  onSubmit,
+  onCancel,
+}: SupplierPurchaseFormProps) {
   const [formData, setFormData] = useState<PurchaseFormState>(createEmptyState);
   const [errors, setErrors] = useState<PurchaseFormErrors>({});
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -110,6 +124,7 @@ export function SupplierPurchaseForm({ editingPurchase, onSubmit, onCancel }: Su
         description: formData.description.trim(),
         amount: amount.value,
         invoice_number: formData.invoice_number.trim().toUpperCase() || null,
+        vehicle_id: formData.vehicle_id || null,
       });
 
       if (ok && !editingPurchase) {
@@ -189,6 +204,25 @@ export function SupplierPurchaseForm({ editingPurchase, onSubmit, onCancel }: Su
           <p id="purchase-invoice-help" className="text-sm text-red-600">
             {errors.invoice_number}
           </p>
+        ) : null}
+      </div>
+
+      <div className="space-y-1.5">
+        <Label htmlFor="purchase-vehicle">
+          Unidad <span className="font-normal text-secondary-dark">(opcional)</span>
+        </Label>
+        <VehiclePicker
+          id="purchase-vehicle"
+          vehicles={vehicles}
+          value={formData.vehicle_id}
+          onChange={(vehicleId) => updateField("vehicle_id", vehicleId)}
+          disabled={isLoadingVehicles}
+          placeholder="Buscar por placa, marca o modelo..."
+        />
+        {isLoadingVehicles ? (
+          <p className="text-sm text-secondary-dark">Cargando unidades...</p>
+        ) : vehiclesError ? (
+          <p className="text-sm text-amber-700">No se pudieron cargar las unidades; puedes guardar la compra sin asociarla.</p>
         ) : null}
       </div>
 

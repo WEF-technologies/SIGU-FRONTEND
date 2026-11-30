@@ -3,11 +3,19 @@ import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tansta
 import { useAuthenticatedFetch } from "@/hooks/useAuthenticatedFetch";
 import { useToast } from "@/hooks/use-toast";
 import { useApiErrorToast } from "@/hooks/useTroubleshooting";
-import { ApiError, isSessionExpiredError } from "@/lib/apiClient";
+import {
+  ApiError,
+  extractItems,
+  isRecord,
+  isSessionExpiredError,
+  readString,
+  requestJson,
+  withAllPages,
+} from "@/lib/apiClient";
 import { formatAmount } from "@/lib/money";
 import { suppliersApi } from "@/services/suppliersApi";
 import { buildPurchaseChanges, supplierPurchasesApi } from "@/services/supplierPurchasesApi";
-import { SupplierPurchase, SupplierPurchaseFilters, SupplierPurchasePayload } from "@/types";
+import { SupplierPurchase, SupplierPurchaseFilters, SupplierPurchasePayload, Vehicle } from "@/types";
 
 /**
  * Llaves jerarquicas: invalidar `supplier(id)` refresca el historial de ese
@@ -18,6 +26,7 @@ export const supplierPurchaseKeys = {
   supplier: (supplierId: string) => [...supplierPurchaseKeys.all, supplierId] as const,
   list: (supplierId: string, filters: SupplierPurchaseFilters) =>
     [...supplierPurchaseKeys.supplier(supplierId), "list", filters] as const,
+  allSuppliers: (filters: SupplierPurchaseFilters) => [...supplierPurchaseKeys.all, "all", filters] as const,
 };
 
 export const supplierDetailKey = (supplierId: string) => ["suppliers", "detail", supplierId] as const;
@@ -80,6 +89,58 @@ export const useSupplierPurchases = ({ supplierId, filters, enabled = true }: Us
   return query;
 };
 
+/** Listado general de compras; el endpoint aplica los permisos de administrador/gerente. */
+export const useAllSupplierPurchases = (filters: SupplierPurchaseFilters, enabled = true) => {
+  const authenticatedFetch = useAuthenticatedFetch();
+  return useQuery({
+    queryKey: supplierPurchaseKeys.allSuppliers(filters),
+    queryFn: ({ signal }) => supplierPurchasesApi.listAllSuppliers(authenticatedFetch, filters, signal),
+    enabled,
+    placeholderData: keepPreviousData,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+  });
+};
+
+const VEHICLES_URL = `${import.meta.env.VITE_API_URL ?? ""}/api/v1/vehicles/`;
+
+/** Unidades disponibles para asociar a una compra. */
+export const useSupplierPurchaseVehicles = () => {
+  const authenticatedFetch = useAuthenticatedFetch();
+  const query = useQuery({
+    queryKey: ["supplier-purchase-vehicles"],
+    queryFn: async ({ signal }) => {
+      const payload = await requestJson(
+        withAllPages(authenticatedFetch),
+        VEHICLES_URL,
+        { method: "GET", signal },
+        "No se pudieron cargar las unidades."
+      );
+
+      return extractItems(payload, ["vehicles"]).flatMap((item): Vehicle[] => {
+        if (!isRecord(item) || typeof item.id !== "string") return [];
+        return [
+          {
+            id: item.id,
+            brand: readString(item, ["brand"]),
+            model: readString(item, ["model"]),
+            year: typeof item.year === "number" ? item.year : 0,
+            plate_number: readString(item, ["plate_number"]),
+            status: readString(item, ["status"]),
+            created_at: readString(item, ["created_at"]),
+            updated_at: readString(item, ["updated_at"]),
+          },
+        ];
+      });
+    },
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
+  });
+
+  useApiErrorToast(query.error, "No se pudieron cargar las unidades.");
+  return query;
+};
+
 /**
  * Altas, correcciones y bajas de compras. Devuelven boolean para que la UI
  * sepa si cerrar el formulario; los avisos se emiten aqui, en un solo lugar.
@@ -90,10 +151,15 @@ export const useSupplierPurchaseMutations = (supplierId: string | undefined) => 
   const { toast } = useToast();
 
   const invalidatePurchases = useCallback(
-    () =>
-      supplierId
-        ? queryClient.invalidateQueries({ queryKey: supplierPurchaseKeys.supplier(supplierId) })
-        : Promise.resolve(),
+    async () => {
+      const invalidations = [queryClient.invalidateQueries({ queryKey: supplierPurchaseKeys.all })];
+      if (supplierId) {
+        invalidations.push(
+          queryClient.invalidateQueries({ queryKey: supplierPurchaseKeys.supplier(supplierId) })
+        );
+      }
+      await Promise.all(invalidations);
+    },
     [queryClient, supplierId]
   );
 

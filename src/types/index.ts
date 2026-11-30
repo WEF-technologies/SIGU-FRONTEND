@@ -887,6 +887,9 @@ export interface SupplierPurchase {
   description: string;
   /** Decimal en texto ("150000.00"); no convertir a number para sumar. */
   amount: string;
+  vehicle_id: string | null;
+  vehicle_plate: string | null;
+  supplier_name: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -897,12 +900,14 @@ export interface SupplierPurchasePayload {
   /** Decimal en texto con punto como separador ("1500.50"). */
   amount: string;
   invoice_number: string | null;
+  vehicle_id?: string | null;
 }
 
 export interface SupplierPurchaseFilters {
   date_from?: string;
   date_to?: string;
   search?: string;
+  vehicle_id?: string;
 }
 
 /**

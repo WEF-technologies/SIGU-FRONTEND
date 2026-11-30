@@ -31,6 +31,8 @@ const SUPPLIERS_BASE_URL = `${import.meta.env.VITE_API_URL ?? ""}/api/v1/supplie
 const purchasesUrl = (supplierId: string) =>
   `${SUPPLIERS_BASE_URL}/${encodeURIComponent(supplierId)}/purchases/`;
 
+const allPurchasesUrl = `${SUPPLIERS_BASE_URL}/purchases/`;
+
 const purchaseUrl = (supplierId: string, purchaseId: string) =>
   `${SUPPLIERS_BASE_URL}/${encodeURIComponent(supplierId)}/purchases/${encodeURIComponent(purchaseId)}`;
 
@@ -51,6 +53,9 @@ export const normalizeSupplierPurchase = (value: unknown): SupplierPurchase => {
     description: readString(purchase, ["description"]),
     // Puede llegar como texto o, con otro serializador, como numero.
     amount: normalizeDecimalString(purchase.amount) ?? "0.00",
+    vehicle_id: readNullableString(purchase, ["vehicle_id"]) ?? null,
+    vehicle_plate: readNullableString(purchase, ["vehicle_plate"]) ?? null,
+    supplier_name: readNullableString(purchase, ["supplier_name"]) ?? null,
     created_at: readString(purchase, ["created_at"]),
     updated_at: readString(purchase, ["updated_at"]),
   };
@@ -61,7 +66,16 @@ const sanitizePurchasePayload = (payload: SupplierPurchasePayload) => ({
   description: clampText(payload.description.trim(), SUPPLIER_PURCHASE_LIMITS.description),
   amount: payload.amount,
   invoice_number: normalizeInvoiceNumber(payload.invoice_number),
+  ...(payload.vehicle_id === undefined ? {} : { vehicle_id: payload.vehicle_id }),
 });
+
+const buildPurchasesQuery = (filters: SupplierPurchaseFilters) =>
+  buildQueryString({
+    date_from: filters.date_from || undefined,
+    date_to: filters.date_to || undefined,
+    search: normalizeText(filters.search) ?? undefined,
+    vehicle_id: filters.vehicle_id || undefined,
+  });
 
 /**
  * El PUT del backend es parcial: solo cambia los campos enviados. Se mandan
@@ -81,6 +95,9 @@ export const buildPurchaseChanges = (
   if (next.invoice_number !== normalizeInvoiceNumber(original.invoice_number)) {
     changes.invoice_number = next.invoice_number;
   }
+  if (next.vehicle_id !== undefined && next.vehicle_id !== original.vehicle_id) {
+    changes.vehicle_id = next.vehicle_id;
+  }
 
   return changes;
 };
@@ -97,17 +114,28 @@ export const supplierPurchasesApi = {
     filters: SupplierPurchaseFilters = {},
     signal?: AbortSignal
   ): Promise<SupplierPurchase[]> => {
-    const query = buildQueryString({
-      date_from: filters.date_from || undefined,
-      date_to: filters.date_to || undefined,
-      search: normalizeText(filters.search) ?? undefined,
-    });
+    const query = buildPurchasesQuery(filters);
 
     const payload = await requestJson(
       withAllPages(authenticatedFetch),
       `${purchasesUrl(supplierId)}${query}`,
       { method: "GET", signal },
       "No se pudo cargar el historial de compras."
+    );
+
+    return extractItems(payload, ["purchases"]).map((item) => normalizeSupplierPurchase(item));
+  },
+
+  listAllSuppliers: async (
+    authenticatedFetch: AuthenticatedFetch,
+    filters: SupplierPurchaseFilters = {},
+    signal?: AbortSignal
+  ): Promise<SupplierPurchase[]> => {
+    const payload = await requestJson(
+      withAllPages(authenticatedFetch),
+      `${allPurchasesUrl}${buildPurchasesQuery(filters)}`,
+      { method: "GET", signal },
+      "No se pudieron cargar las compras de proveedores."
     );
 
     return extractItems(payload, ["purchases"]).map((item) => normalizeSupplierPurchase(item));

@@ -212,6 +212,9 @@ const translateVehicleModuleMessage = (raw: string): string | null => {
 
 /** Mensajes del modulo de proveedores y de su historial de compras. */
 const translateSupplierMessage = (raw: string): string | null => {
+  if (/PURCHASE_VEHICLE_NOT_FOUND|^vehicle not found$/i.test(raw)) {
+    return "La unidad seleccionada no existe o fue eliminada.";
+  }
   if (/cannot delete supplier with purchase history/i.test(raw)) {
     return "No se puede eliminar un proveedor con compras registradas. Marcalo como inactivo.";
   }
