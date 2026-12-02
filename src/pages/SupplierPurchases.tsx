@@ -22,6 +22,7 @@ import {
 } from "@/hooks/useSupplierPurchases";
 import { formatDateOnly, toDateOnlyLocalValue } from "@/lib/dates";
 import { formatAmount, parseDecimalToCents } from "@/lib/money";
+import { getVehicleDescription } from "@/lib/vehicleDisplay";
 import { SupplierPurchase, SupplierPurchaseFilters, SupplierPurchasePayload } from "@/types";
 import { AlertTriangle, ArrowLeft, Ban, Edit, Plus, RefreshCw, Trash2 } from "lucide-react";
 
@@ -119,6 +120,10 @@ export default function SupplierPurchases() {
   const supplierQuery = useSupplierDetail(supplierId);
   const purchasesQuery = useSupplierPurchases({ supplierId, filters, enabled: !isRangeInvalid });
   const vehiclesQuery = useSupplierPurchaseVehicles();
+  const vehicleDescriptions = useMemo(
+    () => new Map((vehiclesQuery.data ?? []).map((vehicle) => [vehicle.id, getVehicleDescription(vehicle)])),
+    [vehiclesQuery.data]
+  );
   const { createPurchase, updatePurchase, deletePurchase } = useSupplierPurchaseMutations(supplierId);
 
   const supplier = supplierQuery.data;
@@ -253,10 +258,12 @@ export default function SupplierPurchases() {
         ),
       },
       {
-        key: "vehicle_plate",
+        key: "vehicle_id",
         header: "Unidad",
         render: (_, purchase) => (
-          <span className="whitespace-nowrap text-sm text-gray-700">{purchase.vehicle_plate || "Sin unidad"}</span>
+          <span className="whitespace-nowrap text-sm text-gray-700">
+            {purchase.vehicle_id ? vehicleDescriptions.get(purchase.vehicle_id) || "Unidad asignada" : "Sin unidad"}
+          </span>
         ),
       },
       {
@@ -290,7 +297,7 @@ export default function SupplierPurchases() {
         ),
       },
     ],
-    [handleDelete, openEdit]
+    [handleDelete, openEdit, vehicleDescriptions]
   );
 
   if (isSupplierMissing) {
@@ -452,7 +459,7 @@ export default function SupplierPurchases() {
                     <option value="all">Todas las unidades</option>
                     {vehiclesQuery.data?.map((vehicle) => (
                       <option key={vehicle.id} value={vehicle.id}>
-                        {vehicle.plate_number} — {vehicle.brand} {vehicle.model}
+                        {getVehicleDescription(vehicle)}
                       </option>
                     ))}
                   </select>

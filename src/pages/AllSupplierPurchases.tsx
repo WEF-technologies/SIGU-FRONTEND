@@ -11,6 +11,7 @@ import { useAllSupplierPurchases, useSupplierPurchaseVehicles } from "@/hooks/us
 import { ApiError } from "@/lib/apiClient";
 import { formatDateOnly } from "@/lib/dates";
 import { formatAmount } from "@/lib/money";
+import { getVehicleDescription } from "@/lib/vehicleDisplay";
 import { SupplierPurchase, SupplierPurchaseFilters } from "@/types";
 import { AlertTriangle, ArrowLeft, RefreshCw } from "lucide-react";
 
@@ -34,6 +35,10 @@ export default function AllSupplierPurchases() {
   const purchasesQuery = useAllSupplierPurchases(filters, !invalidDateRange);
   const vehiclesQuery = useSupplierPurchaseVehicles();
   const purchases = invalidDateRange ? [] : purchasesQuery.data ?? [];
+  const vehicleDescriptions = useMemo(
+    () => new Map((vehiclesQuery.data ?? []).map((vehicle) => [vehicle.id, getVehicleDescription(vehicle)])),
+    [vehiclesQuery.data]
+  );
   const hasFilters = Boolean(dateFrom || dateTo || search.trim() || vehicleId);
   const hasPermissionError = purchasesQuery.error instanceof ApiError && purchasesQuery.error.status === 403;
 
@@ -75,9 +80,12 @@ export default function AllSupplierPurchases() {
         render: (_, purchase) => purchase.invoice_number || <span className="text-gray-400">Sin factura</span>,
       },
       {
-        key: "vehicle_plate",
+        key: "vehicle_id",
         header: "Unidad",
-        render: (_, purchase) => purchase.vehicle_plate || <span className="text-gray-400">Sin unidad</span>,
+        render: (_, purchase) =>
+          purchase.vehicle_id
+            ? vehicleDescriptions.get(purchase.vehicle_id) || "Unidad asignada"
+            : <span className="text-gray-400">Sin unidad</span>,
       },
       {
         key: "amount",
@@ -100,7 +108,7 @@ export default function AllSupplierPurchases() {
         ),
       },
     ],
-    []
+    [vehicleDescriptions]
   );
 
   return (
@@ -181,7 +189,7 @@ export default function AllSupplierPurchases() {
                 <option value="all">Todas las unidades</option>
                 {vehiclesQuery.data?.map((vehicle) => (
                   <option key={vehicle.id} value={vehicle.id}>
-                    {vehicle.plate_number} — {vehicle.brand} {vehicle.model}
+                    {getVehicleDescription(vehicle)}
                   </option>
                 ))}
               </select>
