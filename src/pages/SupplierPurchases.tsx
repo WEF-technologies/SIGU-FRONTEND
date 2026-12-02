@@ -3,6 +3,7 @@ import { Link, useParams } from "react-router-dom";
 import { DataTable, type Column } from "@/components/shared/DataTable";
 import { FormModal } from "@/components/shared/FormModal";
 import { SearchFilter } from "@/components/shared/SearchFilter";
+import { TwoLineCell } from "@/components/shared/TwoLineCell";
 import { SupplierPurchaseForm } from "@/components/suppliers/SupplierPurchaseForm";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -22,7 +23,7 @@ import {
 } from "@/hooks/useSupplierPurchases";
 import { formatDateOnly, toDateOnlyLocalValue } from "@/lib/dates";
 import { formatAmount, parseDecimalToCents } from "@/lib/money";
-import { getVehicleDescription } from "@/lib/vehicleDisplay";
+import { getVehicleDescription, getVehicleOptionLabel } from "@/lib/vehicleDisplay";
 import { SupplierPurchase, SupplierPurchaseFilters, SupplierPurchasePayload } from "@/types";
 import { AlertTriangle, ArrowLeft, Ban, Edit, Plus, RefreshCw, Trash2 } from "lucide-react";
 
@@ -120,8 +121,8 @@ export default function SupplierPurchases() {
   const supplierQuery = useSupplierDetail(supplierId);
   const purchasesQuery = useSupplierPurchases({ supplierId, filters, enabled: !isRangeInvalid });
   const vehiclesQuery = useSupplierPurchaseVehicles();
-  const vehicleDescriptions = useMemo(
-    () => new Map((vehiclesQuery.data ?? []).map((vehicle) => [vehicle.id, getVehicleDescription(vehicle)])),
+  const vehiclesById = useMemo(
+    () => new Map((vehiclesQuery.data ?? []).map((vehicle) => [vehicle.id, vehicle])),
     [vehiclesQuery.data]
   );
   const { createPurchase, updatePurchase, deletePurchase } = useSupplierPurchaseMutations(supplierId);
@@ -260,11 +261,24 @@ export default function SupplierPurchases() {
       {
         key: "vehicle_id",
         header: "Unidad",
-        render: (_, purchase) => (
-          <span className="whitespace-nowrap text-sm text-gray-700">
-            {purchase.vehicle_id ? vehicleDescriptions.get(purchase.vehicle_id) || "Unidad asignada" : "Sin unidad"}
-          </span>
-        ),
+        sortValue: (purchase) => {
+          if (!purchase.vehicle_id) return "";
+          const vehicle = vehiclesById.get(purchase.vehicle_id);
+          return getVehicleDescription(vehicle, purchase.vehicle_plate ?? "");
+        },
+        render: (_, purchase) => {
+          if (!purchase.vehicle_id) return <span className="text-sm text-gray-400">Sin unidad</span>;
+
+          const vehicle = vehiclesById.get(purchase.vehicle_id);
+          const description = getVehicleDescription(vehicle, purchase.vehicle_plate || "Unidad asignada");
+          const plate = vehicle?.plate_number || purchase.vehicle_plate;
+
+          return plate && description !== plate ? (
+            <TwoLineCell primary={description} secondary={plate} />
+          ) : (
+            <span className="whitespace-nowrap text-sm text-gray-700">{description}</span>
+          );
+        },
       },
       {
         key: "actions",
@@ -297,7 +311,7 @@ export default function SupplierPurchases() {
         ),
       },
     ],
-    [handleDelete, openEdit, vehicleDescriptions]
+    [handleDelete, openEdit, vehiclesById]
   );
 
   if (isSupplierMissing) {
@@ -459,7 +473,7 @@ export default function SupplierPurchases() {
                     <option value="all">Todas las unidades</option>
                     {vehiclesQuery.data?.map((vehicle) => (
                       <option key={vehicle.id} value={vehicle.id}>
-                        {getVehicleDescription(vehicle)}
+                        {getVehicleOptionLabel(vehicle)}
                       </option>
                     ))}
                   </select>
@@ -515,6 +529,17 @@ export default function SupplierPurchases() {
               <DataTable
                 data={purchases}
                 columns={columns}
+                searchAccessor={(purchase) => {
+                  const vehicle = purchase.vehicle_id ? vehiclesById.get(purchase.vehicle_id) : undefined;
+                  return [
+                    purchase.description,
+                    purchase.invoice_number,
+                    purchase.vehicle_plate,
+                    getVehicleDescription(vehicle, ""),
+                  ]
+                    .filter(Boolean)
+                    .join(" ");
+                }}
                 isLoading={isLoading}
                 defaultSort={{ key: "purchase_date", direction: "desc" }}
                 initialPageSize={20}
