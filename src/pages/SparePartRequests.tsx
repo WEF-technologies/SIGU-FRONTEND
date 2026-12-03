@@ -1,12 +1,15 @@
-import { useState, useEffect, useCallback, useMemo } from "react";
-import { DataTable, Column } from "@/components/shared/DataTable";
+import { useState, useMemo } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { DataTable, type Column } from "@/components/shared/DataTable";
 import { FilterPanel, FilterSelect } from "@/components/shared/FilterPanel";
 import { StatusBadge } from "@/components/shared/StatusBadge";
 import { FormModal } from "@/components/shared/FormModal";
+import { TwoLineCell } from "@/components/shared/TwoLineCell";
 import {
   SparePartRequestForm,
   type SparePartRequestSubmission,
 } from "@/components/spareparts/SparePartRequestForm";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -18,16 +21,22 @@ import {
   Plus,
   Clock,
   Loader2,
+  RefreshCw,
 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { useAuthenticatedFetch } from "@/hooks/useAuthenticatedFetch";
-import { localizeApiErrorPayload } from "@/lib/errorI18n";
+import {
+  extractItems,
+  fetchAllPages,
+  isRecord,
+  isSessionExpiredError,
+  parseApiError,
+} from "@/lib/apiClient";
 import { buildOptionsFromValues, countActiveFilters, matchesOption } from "@/lib/filtering";
 
 const API_URL = import.meta.env.VITE_API_URL ?? "";
-const REQUESTS_PAGE_SIZE = 500;
-const MAX_REQUESTS_PAGES = 20;
 const AUTO_REFRESH_MS = 45000;
+const REQUESTS_QUERY_KEY = ["spare-part-requests"] as const;
 
 type RequestStatus = "pending" | "approved" | "rejected";
 
@@ -50,15 +59,14 @@ interface SparePartRequest {
   created_at: string;
 }
 
+const EMPTY_REQUESTS: SparePartRequest[] = [];
+
 interface RequestCounts {
   total: number;
   pending: number;
   approved: number;
   rejected: number;
 }
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null;
 
 const isRequestStatus = (value: unknown): value is RequestStatus =>
   value === "pending" || value === "approved" || value === "rejected";
@@ -97,48 +105,11 @@ const formatTargetArea = (value?: string): string => {
 
 const formatRequestCode = (value?: string): string => {
   const normalized = value?.trim();
-  return normalized ? normalized : "Sin codigo";
+  return normalized ? normalized : "Sin código";
 };
 
 const getRequestIdentifier = ({ code, description }: Pick<SparePartRequest, "code" | "description">) =>
   code.trim() || description.trim() || "solicitud";
-
-const extractItemsFromPayload = (payload: unknown): unknown[] => {
-  if (Array.isArray(payload)) return payload;
-  if (!isRecord(payload)) return [];
-
-  const direct = [payload.items, payload.results, payload.requests, payload.data];
-  for (const candidate of direct) {
-    if (Array.isArray(candidate)) return candidate;
-  }
-
-  if (isRecord(payload.data)) {
-    if (Array.isArray(payload.data.items)) return payload.data.items;
-    if (Array.isArray(payload.data.results)) return payload.data.results;
-    if (Array.isArray(payload.data.requests)) return payload.data.requests;
-  }
-
-  return [];
-};
-
-const extractTotalFromPayload = (payload: unknown): number | null => {
-  if (!isRecord(payload)) return null;
-
-  if (typeof payload.total === "number") return payload.total;
-  if (typeof payload.count === "number") return payload.count;
-
-  if (isRecord(payload.pagination)) {
-    if (typeof payload.pagination.total === "number") return payload.pagination.total;
-    if (typeof payload.pagination.count === "number") return payload.pagination.count;
-  }
-
-  if (isRecord(payload.meta)) {
-    if (typeof payload.meta.total === "number") return payload.meta.total;
-    if (typeof payload.meta.count === "number") return payload.meta.count;
-  }
-
-  return null;
-};
 
 const normalizeRequest = (payload: unknown): SparePartRequest | null => {
   if (!isRecord(payload)) return null;
@@ -195,15 +166,6 @@ const toLocalizedDate = (value?: string): string => {
   return parsed.toLocaleDateString("es-ES");
 };
 
-const parseBackendErrorMessage = async (response: Response, fallback: string) => {
-  try {
-    const body = await response.json();
-    return localizeApiErrorPayload(body, fallback);
-  } catch {
-    return fallback;
-  }
-};
-
 const sortRequestsByCreatedAtDesc = (items: SparePartRequest[]) =>
   [...items].sort((a, b) => {
     const left = Date.parse(a.created_at || a.date || "");
@@ -211,16 +173,10 @@ const sortRequestsByCreatedAtDesc = (items: SparePartRequest[]) =>
     return (Number.isNaN(right) ? 0 : right) - (Number.isNaN(left) ? 0 : left);
   });
 
-interface FetchRequestsOptions {
-  silent?: boolean;
-  suppressErrorToast?: boolean;
-}
-
 export default function SparePartRequests() {
   const { toast } = useToast();
   const authenticatedFetch = useAuthenticatedFetch();
-
-  const [requests, setRequests] = useState<SparePartRequest[]>([]);
+  const queryClient = useQueryClient();
   // Se descargan todas las solicitudes y se filtran aquí, al instante.
   const [statusFilter, setStatusFilter] = useState<"all" | RequestStatus>("all");
   const [itemTypeFilter, setItemTypeFilter] = useState("");
@@ -229,86 +185,129 @@ export default function SparePartRequests() {
   const [statusUpdateNotes, setStatusUpdateNotes] = useState("");
   const [isDetailModalOpen, setIsDetailModalOpen] = useState(false);
   const [isNewRequestModalOpen, setIsNewRequestModalOpen] = useState(false);
-  const [isLoading, setIsLoading] = useState(true);
-  const [isSubmittingNewRequest, setIsSubmittingNewRequest] = useState(false);
-  const [updatingRequestId, setUpdatingRequestId] = useState<string | null>(null);
-
-  const fetchRequestCollection = useCallback(async () => {
-    let offset = 0;
-    const collected: SparePartRequest[] = [];
-
-    for (let page = 0; page < MAX_REQUESTS_PAGES; page += 1) {
-      const params = new URLSearchParams({
-        limit: String(REQUESTS_PAGE_SIZE),
-        offset: String(offset),
-      });
-
+  const notifyMutationError = (error: unknown, fallback: string) => {
+    if (isSessionExpiredError(error)) return;
+    console.error(fallback, error);
+    toast({
+      title: "Error",
+      description:
+        error instanceof TypeError
+          ? "No se pudo conectar al servidor. Inténtalo de nuevo."
+          : error instanceof Error && error.message
+            ? error.message
+            : fallback,
+      variant: "destructive",
+    });
+  };
+  const updateRequestMutation = useMutation({
+    mutationFn: async ({
+      request,
+      newStatus,
+      notes,
+    }: {
+      request: SparePartRequest;
+      newStatus: Extract<RequestStatus, "approved" | "rejected">;
+      notes: string;
+    }) => {
       const response = await authenticatedFetch(
-        `${API_URL}/api/v1/spare_part_requests/?${params.toString()}`
+        `${API_URL}/api/v1/spare_part_requests/${encodeURIComponent(request.id)}`,
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            status: newStatus,
+            ...(notes ? { notes } : {}),
+          }),
+        }
       );
-
       if (!response.ok) {
-        const message = await parseBackendErrorMessage(response, "No se pudieron cargar las solicitudes.");
-        throw new Error(message);
+        throw await parseApiError(response, "No se pudo actualizar el estado de la solicitud.");
       }
 
-      const payload = await response.json();
-      const rawItems = extractItemsFromPayload(payload);
-      const normalizedItems = rawItems
+      return { request, newStatus };
+    },
+    onSuccess: async ({ request, newStatus }) => {
+      await queryClient.invalidateQueries({ queryKey: REQUESTS_QUERY_KEY });
+      const statusText = newStatus === "approved" ? "aprobada" : "rechazada";
+      toast({
+        title: `Solicitud ${statusText}`,
+        description: `La solicitud ${getRequestIdentifier(request)} ha sido ${statusText} correctamente.`,
+      });
+      setStatusUpdateNotes("");
+      setIsDetailModalOpen(false);
+    },
+    onError: (error) => notifyMutationError(error, "No se pudo actualizar la solicitud."),
+  });
+  const createRequestMutation = useMutation({
+    mutationFn: async ({
+      requestData,
+      payload,
+      normalizedCode,
+    }: {
+      requestData: SparePartRequestSubmission;
+      payload: Record<string, string>;
+      normalizedCode: string | undefined;
+    }) => {
+      const response = await authenticatedFetch(`${API_URL}/api/v1/spare_part_requests/`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!response.ok) {
+        throw await parseApiError(response, "No se pudo crear la solicitud.");
+      }
+
+      return { requestData, normalizedCode };
+    },
+    onSuccess: async ({ requestData, normalizedCode }) => {
+      await queryClient.invalidateQueries({ queryKey: REQUESTS_QUERY_KEY });
+      toast({
+        title: "Solicitud enviada",
+        description: `Solicitud ${normalizedCode?.toUpperCase() ?? requestData.description.trim()} creada correctamente.`,
+      });
+      setIsNewRequestModalOpen(false);
+    },
+    onError: (error) => notifyMutationError(error, "No se pudo crear la solicitud."),
+  });
+  const requestsQuery = useQuery({
+    queryKey: REQUESTS_QUERY_KEY,
+    queryFn: async ({ signal }) => {
+      const response = await fetchAllPages(
+        authenticatedFetch,
+        `${API_URL}/api/v1/spare_part_requests/`,
+        { signal }
+      );
+      if (!response.ok) {
+        throw await parseApiError(response, "No se pudieron cargar las solicitudes.");
+      }
+
+      const payload: unknown = await response.json();
+      const requests = extractItems(payload, ["requests"])
         .map(normalizeRequest)
         .filter((item): item is SparePartRequest => item !== null);
+      const uniqueById = Array.from(new Map(requests.map((item) => [item.id, item])).values());
 
-      if (rawItems.length === 0) break;
+      return sortRequestsByCreatedAtDesc(uniqueById);
+    },
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+    refetchInterval: () => {
+      const hasPendingUiInteraction =
+        isNewRequestModalOpen ||
+        isDetailModalOpen ||
+        createRequestMutation.isPending ||
+        updateRequestMutation.isPending;
 
-      collected.push(...normalizedItems);
-
-      if (Array.isArray(payload)) break;
-
-      offset += rawItems.length;
-
-      const total = extractTotalFromPayload(payload);
-      if (total !== null && offset >= total) break;
-      if (rawItems.length < REQUESTS_PAGE_SIZE) break;
-    }
-
-    const uniqueById = Array.from(
-      new Map(collected.map((item) => [item.id, item])).values()
-    );
-
-    return sortRequestsByCreatedAtDesc(uniqueById);
-  }, [authenticatedFetch]);
-
-  const fetchRequests = useCallback(async (options: FetchRequestsOptions = {}) => {
-    const { silent = false, suppressErrorToast = silent } = options;
-
-    if (!silent) {
-      setIsLoading(true);
-    }
-
-    try {
-      setRequests(await fetchRequestCollection());
-    } catch (error) {
-      if (!suppressErrorToast) {
-        const message =
-          error instanceof Error && error.message
-            ? error.message
-            : "No se pudieron cargar las solicitudes.";
-        toast({
-          title: "Error cargando solicitudes",
-          description: message,
-          variant: "destructive",
-        });
-      }
-
-      if (!silent) {
-        setRequests([]);
-      }
-    } finally {
-      if (!silent) {
-        setIsLoading(false);
-      }
-    }
-  }, [fetchRequestCollection, toast]);
+      return document.visibilityState === "visible" && !hasPendingUiInteraction
+        ? AUTO_REFRESH_MS
+        : false;
+    },
+    refetchIntervalInBackground: false,
+  });
+  const requests = requestsQuery.data ?? EMPTY_REQUESTS;
+  const isSubmittingNewRequest = createRequestMutation.isPending;
+  const isUpdatingRequest = (requestId: string) =>
+    updateRequestMutation.isPending && updateRequestMutation.variables?.request.id === requestId;
 
   const filterOptions = useMemo(
     () => ({
@@ -339,137 +338,39 @@ export default function SparePartRequests() {
     [requestsByTypeAndArea, statusFilter]
   );
 
-  useEffect(() => {
-    void fetchRequests();
-  }, [fetchRequests]);
-
-  useEffect(() => {
-    const intervalId = window.setInterval(() => {
-      if (document.visibilityState !== "visible") return;
-
-      const hasPendingUiInteraction =
-        isNewRequestModalOpen ||
-        isDetailModalOpen ||
-        isSubmittingNewRequest ||
-        updatingRequestId !== null;
-
-      if (hasPendingUiInteraction) return;
-
-      void fetchRequests({ silent: true });
-    }, AUTO_REFRESH_MS);
-
-    return () => {
-      window.clearInterval(intervalId);
-    };
-  }, [fetchRequests, isDetailModalOpen, isNewRequestModalOpen, isSubmittingNewRequest, updatingRequestId]);
-
   const handleViewDetails = (request: SparePartRequest) => {
     setSelectedRequest(request);
     setStatusUpdateNotes("");
     setIsDetailModalOpen(true);
   };
 
-  const handleStatusChange = async (
+  const handleStatusChange = (
     request: SparePartRequest,
     newStatus: Extract<RequestStatus, "approved" | "rejected">
   ) => {
-    setUpdatingRequestId(request.id);
-    try {
-      const normalizedNotes = statusUpdateNotes.trim();
-      const response = await authenticatedFetch(
-        `${API_URL}/api/v1/spare_part_requests/${encodeURIComponent(request.id)}`,
-        {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            status: newStatus,
-            ...(normalizedNotes ? { notes: normalizedNotes } : {}),
-          }),
-        }
-      );
-
-      if (response.ok) {
-        const statusText = newStatus === "approved" ? "aprobada" : "rechazada";
-        await fetchRequests({ silent: true, suppressErrorToast: true });
-        toast({
-          title: `Solicitud ${statusText}`,
-          description: `La solicitud ${getRequestIdentifier(request)} ha sido ${statusText} correctamente.`,
-        });
-        setStatusUpdateNotes("");
-        setIsDetailModalOpen(false);
-      } else {
-        const message = await parseBackendErrorMessage(
-          response,
-          "No se pudo actualizar el estado de la solicitud."
-        );
-        toast({
-          title: "Error",
-          description: message,
-          variant: "destructive",
-        });
-      }
-    } catch {
-      toast({
-        title: "Error",
-        description: "No se pudo conectar al servidor para actualizar la solicitud.",
-        variant: "destructive",
-      });
-    } finally {
-      setUpdatingRequestId(null);
-    }
+    updateRequestMutation.mutate({
+      request,
+      newStatus,
+      notes: statusUpdateNotes.trim(),
+    });
   };
 
-  const handleNewRequest = async (requestData: SparePartRequestSubmission) => {
-    setIsSubmittingNewRequest(true);
-    try {
-      const normalizedCode = requestData.code?.trim();
-      const payload = {
-        description: requestData.description.trim(),
-        requested_by: requestData.requestedBy.trim(),
-        date: requestData.date,
-        item_type: requestData.itemType.trim() || "spare_part",
-        target_area: requestData.targetArea.trim() || "general",
-        ...(normalizedCode ? { code: normalizedCode.toUpperCase() } : {}),
-        ...(requestData.notes?.trim() ? { notes: requestData.notes.trim() } : {}),
-        ...(requestData.targetReference?.trim()
-          ? { target_reference: requestData.targetReference.trim() }
-          : {}),
-      };
+  const handleNewRequest = (requestData: SparePartRequestSubmission) => {
+    const normalizedCode = requestData.code?.trim();
+    const payload = {
+      description: requestData.description.trim(),
+      requested_by: requestData.requestedBy.trim(),
+      date: requestData.date,
+      item_type: requestData.itemType.trim() || "spare_part",
+      target_area: requestData.targetArea.trim() || "general",
+      ...(normalizedCode ? { code: normalizedCode.toUpperCase() } : {}),
+      ...(requestData.notes?.trim() ? { notes: requestData.notes.trim() } : {}),
+      ...(requestData.targetReference?.trim()
+        ? { target_reference: requestData.targetReference.trim() }
+        : {}),
+    };
 
-      const response = await authenticatedFetch(`${API_URL}/api/v1/spare_part_requests/`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-
-      if (response.ok) {
-        await fetchRequests({ silent: true, suppressErrorToast: true });
-
-        toast({
-          title: "Solicitud enviada",
-          description: `Solicitud ${normalizedCode?.toUpperCase() ?? requestData.description.trim()} creada correctamente.`,
-        });
-        setIsNewRequestModalOpen(false);
-      } else {
-        const message = await parseBackendErrorMessage(
-          response,
-          "No se pudo crear la solicitud."
-        );
-        toast({
-          title: "Error",
-          description: message,
-          variant: "destructive",
-        });
-      }
-    } catch {
-      toast({
-        title: "Error",
-        description: "No se pudo conectar al servidor para crear la solicitud.",
-        variant: "destructive",
-      });
-    } finally {
-      setIsSubmittingNewRequest(false);
-    }
+    createRequestMutation.mutate({ requestData, payload, normalizedCode });
   };
 
   const handleClearFilters = () => {
@@ -481,7 +382,7 @@ export default function SparePartRequests() {
   const columns: Column<SparePartRequest>[] = [
     {
       key: "code",
-      header: "Codigo",
+      header: "Código",
       render: (value: string) => formatRequestCode(value),
       sortValue: (request) => request.code || request.description,
     },
@@ -493,8 +394,13 @@ export default function SparePartRequests() {
     },
     {
       key: "target_area",
-      header: "Area destino",
-      render: (value: string) => formatTargetArea(value),
+      header: "Área destino",
+      render: (_, request) => (
+        <TwoLineCell
+          primary={formatTargetArea(request.target_area)}
+          secondary={request.target_reference}
+        />
+      ),
     },
     { key: "requested_by", header: "Solicitado por" },
     {
@@ -518,7 +424,7 @@ export default function SparePartRequests() {
             variant="outline"
             size="sm"
             onClick={() => handleViewDetails(request)}
-            disabled={updatingRequestId === request.id}
+            disabled={isUpdatingRequest(request.id)}
             className="h-8 w-8 p-0 border-blue-200 text-blue-600 hover:bg-blue-50"
             title="Ver detalles"
           >
@@ -531,11 +437,11 @@ export default function SparePartRequests() {
                 variant="outline"
                 size="sm"
                 onClick={() => handleStatusChange(request, "approved")}
-                disabled={updatingRequestId === request.id}
+                disabled={isUpdatingRequest(request.id)}
                 className="h-8 w-8 p-0 border-green-200 text-green-600 hover:bg-green-50"
                 title="Aprobar"
               >
-                {updatingRequestId === request.id ? (
+                {isUpdatingRequest(request.id) ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
                 ) : (
                   <CheckCircle className="w-4 h-4" />
@@ -545,11 +451,11 @@ export default function SparePartRequests() {
                 variant="outline"
                 size="sm"
                 onClick={() => handleStatusChange(request, "rejected")}
-                disabled={updatingRequestId === request.id}
+                disabled={isUpdatingRequest(request.id)}
                 className="h-8 w-8 p-0 border-red-200 text-red-600 hover:bg-red-50"
                 title="Rechazar"
               >
-                {updatingRequestId === request.id ? (
+                {isUpdatingRequest(request.id) ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
                 ) : (
                   <XCircle className="w-4 h-4" />
@@ -583,17 +489,41 @@ export default function SparePartRequests() {
         <div>
           <h1 className="text-3xl font-bold text-primary-900">Solicitudes de Insumos</h1>
           <p className="text-gray-600 mt-1">Gestiona solicitudes de repuestos y otros insumos esenciales.</p>
-          <p className="text-xs text-gray-500 mt-1">Actualizacion automatica cada 45 segundos.</p>
+          <p className="text-xs text-gray-500 mt-1">Actualización automática cada 45 segundos.</p>
         </div>
-        <Button
-          onClick={() => setIsNewRequestModalOpen(true)}
-          disabled={isSubmittingNewRequest}
-          className="flex items-center gap-2 bg-primary hover:bg-primary/90 text-white px-5 py-2.5 font-medium shadow-sm"
-        >
-          <Plus className="w-4 h-4" />
-          Nueva Solicitud
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button
+            variant="outline"
+            size="icon"
+            onClick={() => void requestsQuery.refetch()}
+            disabled={requestsQuery.isFetching}
+            className="border-primary-200 text-primary hover:bg-primary-50"
+            aria-label="Actualizar"
+            title="Actualizar"
+          >
+            <RefreshCw className={`h-4 w-4 ${requestsQuery.isFetching ? "animate-spin" : ""}`} />
+          </Button>
+          <Button
+            onClick={() => setIsNewRequestModalOpen(true)}
+            disabled={isSubmittingNewRequest}
+            className="flex items-center gap-2 bg-primary hover:bg-primary/90 text-white px-5 py-2.5 font-medium shadow-sm"
+          >
+            <Plus className="w-4 h-4" />
+            Nueva Solicitud
+          </Button>
+        </div>
       </div>
+
+      {requestsQuery.isError ? (
+        <Alert variant="destructive">
+          <AlertDescription>
+            {requestsQuery.error instanceof Error
+              ? requestsQuery.error.message
+              : "No se pudieron actualizar las solicitudes."}{" "}
+            Usa "Actualizar" para volver a intentarlo.
+          </AlertDescription>
+        </Alert>
+      ) : null}
 
       {/* Resumen de estado */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -716,11 +646,11 @@ export default function SparePartRequests() {
             REQUEST_STATUS_LABELS[request.status],
           ].join(" ")
         }
-        searchPlaceholder="Buscar por código, descripción, solicitante, tipo o area..."
-        defaultSort={{ key: "created_at", direction: "desc" }}
+        searchPlaceholder="Buscar por código, descripción, solicitante, tipo o área..."
+        defaultSort={{ key: "date", direction: "desc" }}
         initialPageSize={20}
         hideAddButton={true}
-        isLoading={isLoading}
+        isLoading={requestsQuery.isLoading}
       />
 
       {/* Modal detalle */}
@@ -750,7 +680,7 @@ export default function SparePartRequests() {
                   <p className="text-gray-600 mt-0.5">{formatItemType(selectedRequest.item_type)}</p>
                 </div>
                 <div>
-                  <span className="font-medium text-gray-700">Area destino:</span>
+                  <span className="font-medium text-gray-700">Área destino:</span>
                   <p className="text-gray-600 mt-0.5">{formatTargetArea(selectedRequest.target_area)}</p>
                 </div>
                 {selectedRequest.target_reference && (
@@ -771,48 +701,50 @@ export default function SparePartRequests() {
                     </p>
                   </div>
                 )}
-                {selectedRequest.status === "pending" && (
-                  <div className="space-y-3 pt-4 border-t">
-                    <div>
-                      <span className="font-medium text-gray-700">Nota de resolucion (opcional):</span>
-                      <Textarea
-                        value={statusUpdateNotes}
-                        onChange={(event) => setStatusUpdateNotes(event.target.value)}
-                        placeholder="Agrega una nota para aprobar o rechazar esta solicitud."
-                        rows={3}
-                        className="mt-1"
-                      />
-                    </div>
+              </div>
 
-                    <div className="flex gap-3">
-                      <Button
-                        onClick={() => handleStatusChange(selectedRequest, "approved")}
-                        disabled={updatingRequestId === selectedRequest.id}
-                        className="flex-1 bg-green-600 hover:bg-green-700 text-white"
-                      >
-                        {updatingRequestId === selectedRequest.id ? (
-                          <Loader2 className="w-4 h-4 mr-2 animate-spin" />
-                        ) : (
-                          <CheckCircle className="w-4 h-4 mr-2" />
-                        )}
-                        {updatingRequestId === selectedRequest.id ? "Procesando..." : "Aprobar"}
-                      </Button>
-                      <Button
-                        onClick={() => handleStatusChange(selectedRequest, "rejected")}
-                        disabled={updatingRequestId === selectedRequest.id}
-                        variant="outline"
-                        className="flex-1 border-red-200 text-red-600 hover:bg-red-50"
-                      >
-                        {updatingRequestId === selectedRequest.id ? (
-                          <Loader2 className="w-4 h-4 mr-2 animate-spin" />
-                        ) : (
-                          <XCircle className="w-4 h-4 mr-2" />
-                        )}
-                        {updatingRequestId === selectedRequest.id ? "Procesando..." : "Rechazar"}
-                      </Button>
-                    </div>
+              {selectedRequest.status === "pending" && (
+                <div className="space-y-3 pt-4 border-t">
+                  <div>
+                    <span className="font-medium text-gray-700">Nota de resolución (opcional):</span>
+                    <Textarea
+                      value={statusUpdateNotes}
+                      onChange={(event) => setStatusUpdateNotes(event.target.value)}
+                      placeholder="Agrega una nota para aprobar o rechazar esta solicitud."
+                      rows={3}
+                      className="mt-1"
+                    />
                   </div>
-                )}
+
+                  <div className="flex gap-3">
+                    <Button
+                      onClick={() => handleStatusChange(selectedRequest, "approved")}
+                      disabled={isUpdatingRequest(selectedRequest.id)}
+                      className="flex-1 bg-green-600 hover:bg-green-700 text-white"
+                    >
+                      {isUpdatingRequest(selectedRequest.id) ? (
+                        <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                      ) : (
+                        <CheckCircle className="w-4 h-4 mr-2" />
+                      )}
+                      {isUpdatingRequest(selectedRequest.id) ? "Procesando..." : "Aprobar"}
+                    </Button>
+                    <Button
+                      onClick={() => handleStatusChange(selectedRequest, "rejected")}
+                      disabled={isUpdatingRequest(selectedRequest.id)}
+                      variant="outline"
+                      className="flex-1 border-red-200 text-red-600 hover:bg-red-50"
+                    >
+                      {isUpdatingRequest(selectedRequest.id) ? (
+                        <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                      ) : (
+                        <XCircle className="w-4 h-4 mr-2" />
+                      )}
+                      {isUpdatingRequest(selectedRequest.id) ? "Procesando..." : "Rechazar"}
+                    </Button>
+                  </div>
+                </div>
+              )}
 
               {selectedRequest.status === "approved" && (
                 <div className="pt-4 border-t">
@@ -831,7 +763,6 @@ export default function SparePartRequests() {
                   </div>
                 </div>
               )}
-            </div>
             </div>
           )}
         </DialogContent>
